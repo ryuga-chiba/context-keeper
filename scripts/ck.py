@@ -56,8 +56,12 @@ DECISIONS_MAX = 200
 DECISIONS_KEEP = 150
 RETENTION_DAYS = 30
 LOCK_STALE_SEC = 30
-WINDOW_1M = 967_000
 WINDOW_200K = 200_000
+COMPACT_BUFFER = 33_000  # compaction runs ~33K below the window: 1M -> ~967K, 400K -> ~367K (model-config)
+WINDOW_1M = 1_000_000 - COMPACT_BUFFER  # compaction line of a full 1M window (967K)
+LINE_AUTO = 400_000 - COMPACT_BUFFER  # `auto` is a 400K window on native-1M models (v2.1.334+): 367K
+LINE_200K = WINDOW_200K - COMPACT_BUFFER  # the buffer is only documented for 400K and 1M; assume it so we notify early
+CALIBRATE_BAND = (0.9, 1.02)  # learn a compaction only when it happened near the line we expected
 TAIL_START_BYTES = 256 * 1024
 TAIL_MAX_BYTES = 64 * 1024 * 1024
 RAW_HUMAN_MAX = 20_000
@@ -596,7 +600,7 @@ def transcript_size(path: Path | None) -> int:
 def canonical_model(model: str | None) -> str:
     value = (model or "").strip().lower()
     value = value.replace("[1m]", "")
-    value = re.sub(r"^(?:[a-z]{2}\.)?anthropic\.", "", value)
+    value = re.sub(r"^(?:[a-z-]+\.)?anthropic\.", "", value)
     value = re.sub(r"-v\d+(?::\d+)?$", "", value)
     value = re.sub(r"@\d{8}$", "", value)
     value = re.sub(r"-\d{8}$", "", value)
@@ -630,28 +634,33 @@ def _family(model: str | None) -> tuple[str, int, int] | None:
     return match.group(1), int(match.group(2)), int(match.group(3) or 0)
 
 
-def _third_party() -> bool:
-    return any(
-        truthy(os.environ.get(name))
-        for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")
-    )
+def _native_1m(model: str | None) -> bool:
+    """Current models with a native 1M window, on every provider (model-config: Default auto-compact thresholds)."""
+    family = _family(model)
+    if not family:
+        return False
+    name, major, minor = family
+    return name == "fable" or (name in ("sonnet", "haiku") and major >= 5) or (name == "opus" and (major, minor) >= (4, 7))
+
+
+def window_to_line(window: int) -> int:
+    """Where compaction really runs for a window: 1M -> ~967K, 400K -> ~367K (documented)."""
+    return max(window - COMPACT_BUFFER, 1)
 
 
 def default_window(model: str | None) -> tuple[int, str]:
-    """Where Claude Code compacts when no window is configured (model-config: default thresholds)."""
+    """The compaction line when no window is configured: native 1M models compact near 400K on `auto`."""
     if truthy(os.environ.get("CLAUDE_CODE_DISABLE_1M_CONTEXT")):
-        return WINDOW_200K, "default (CLAUDE_CODE_DISABLE_1M_CONTEXT)"
+        return LINE_200K, "default (CLAUDE_CODE_DISABLE_1M_CONTEXT)"
+    if _native_1m(model):
+        return LINE_AUTO, f"default (auto 400K: {canonical_model(model)})"
     if "[1m]" in (model or "").lower():
         return WINDOW_1M, "default ([1m] model)"
-    family = _family(model)
-    if family:
-        name, major, minor = family
-        # Sonnet 5+ and Fable run with 1M on every provider; Opus 4.7+ only on the Anthropic API.
-        if name == "fable" or (name == "sonnet" and major >= 5):
-            return WINDOW_1M, f"default (native 1M: {canonical_model(model)})"
-        if name == "opus" and (major, minor) >= (4, 7) and not _third_party():
-            return WINDOW_1M, f"default (native 1M: {canonical_model(model)})"
-    return WINDOW_200K, f"default (200K: {canonical_model(model) or 'unknown model'})"
+    if _family(model) is None:
+        # A model this script can't place (a new family, a gateway alias). Claude Code may well treat it as a
+        # native 1M model on `auto`, so assume 400K: an early nudge is harmless, a missed one is not.
+        return LINE_AUTO, f"default (auto 400K assumed: unrecognised id {canonical_model(model) or '?'})"
+    return LINE_200K, f"default (200K: {canonical_model(model)})"
 
 
 def managed_settings_path() -> Path:
@@ -668,7 +677,7 @@ def window_from_settings(data: dict, model: str | None) -> int | None:
     if isinstance(model_settings, dict) and canon:
         for key, value in model_settings.items():
             key_canon = canonical_model(str(key))
-            if isinstance(value, dict) and key_canon and (canon == key_canon or canon.startswith(key_canon)):
+            if isinstance(value, dict) and key_canon and canon == key_canon:  # sizes are saved per model version
                 parsed = parse_window(value.get("autoCompactWindow"))
                 if parsed:
                     return parsed
@@ -696,7 +705,7 @@ def model_cap(model: str | None) -> int:
     family = _family(model)
     if family:
         name, major, minor = family
-        if name == "haiku" or (name == "opus" and (major, minor) < (4, 6)) or (name == "sonnet" and (major, minor) < (4, 6)):
+        if (name == "haiku" and major < 5) or (name in ("opus", "sonnet") and (major, minor) < (4, 6)):
             return WINDOW_200K
     return 1_000_000  # 4.6 models have a [1m] variant we may not see; unknown ids: don't guess low
 
@@ -706,14 +715,21 @@ def calibration_key(model: str | None) -> str:
 
 
 def _env_window() -> int | None:
-    value = (os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or "").strip()
-    return int(value) if value.isdigit() and int(value) >= 10_000 else None  # plain token count only
+    """CLAUDE_CODE_AUTO_COMPACT_WINDOW: tokens, or <n>k / <n>M (v2.1.304+). Below 100K reads as 100K, above 1M as 1M."""
+    value = (os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or "").strip().lower().replace(",", "")
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([km]?)", value)
+    if not match:
+        return None
+    tokens = float(match.group(1)) * {"": 1, "k": 1_000, "m": 1_000_000}[match.group(2)]
+    return int(min(max(tokens, 100_000), 1_000_000))
 
 
 def resolve_window(ctx: Ctx, model: str | None, observed: int | None = None) -> tuple[int, str]:
+    """Where auto-compaction is expected to run, in tokens (the "100%" of the usage bands), and why."""
     model = effective_model(ctx, model)
-    window, source = _env_window(), "env CLAUDE_CODE_AUTO_COMPACT_WINDOW"
-    if window is None:
+    cap = model_cap(model)
+    configured, source = _env_window(), "env CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+    if configured is None:
         start = ctx.start
         files = [("managed settings", managed_settings_path())]
         for label, name in (("local settings", "settings.local.json"), ("project settings", "settings.json")):
@@ -723,31 +739,40 @@ def resolve_window(ctx: Ctx, model: str | None, observed: int | None = None) -> 
         for label, path in files:
             value = window_from_settings(load_json(path, {}), model)
             if value:
-                window, source = value, f"{label} autoCompactWindow"
+                configured, source = value, f"{label} autoCompactWindow"
                 break
-    if window is None:
+    line = None
+    if configured is not None:
+        capped = min(configured, cap)
+        line = window_to_line(capped)
+        source += f" {configured // 1000}K"
+        if capped != configured:
+            source += f" → capped at the model window {capped // 1000}K"
+        source += f" → compaction near {line // 1000}K"
+    else:
         key = calibration_key(model)
         calibration = load_json(ctx.calibration_path, {})
         value = calibration.get(key) if key else None
         if isinstance(value, int) and value > 0:
-            if observed and observed > value * 1.02:
+            default_line = default_window(model)[0]
+            # A line learned under a bigger window (resumed long chat, scheduled task, older Claude Code) must
+            # not outlive it: on `auto`, nothing above the default is trusted.
+            too_big = default_line == LINE_AUTO and value > LINE_AUTO * CALIBRATE_BAND[1]
+            if too_big or (observed and observed > value * 1.02):
                 calibration.pop(key, None)  # stale (e.g. a one-launch --autocompact); fall back below
                 with contextlib.suppress(OSError, CkError):
                     save_json(ctx.calibration_path, calibration)
             else:
-                window, source = value, "calibrated from last auto-compaction"
-    configured = window
-    if window is None:
-        window, source = default_window(model)
-    elif window > model_cap(model):
-        window = model_cap(model)
-        source += f" → capped at the model window {window // 1000}K"
-    if observed and observed > window * 1.02:
-        # Our view of the model was wrong: step up to the next plausible line, not straight past it.
-        ladder = sorted({v for v in (configured, model_cap(model), WINDOW_1M) if v})
-        window = next((v for v in ladder if v >= observed * 1.02), int(observed * 1.05))
+                line, source = value, "calibrated from last auto-compaction"
+    if line is None:
+        line, source = default_window(model)
+    if observed and observed > line * 1.02:
+        # Our view of the model was wrong (older Claude Code, resumed long chat, unknown id): step up, not past.
+        steps = {line, window_to_line(cap), WINDOW_1M}
+        steps.add(window_to_line(min(configured, 1_000_000)) if configured is not None else LINE_AUTO)
+        line = next((v for v in sorted(steps) if v >= observed * 1.02), int(observed * 1.05))
         source += " → raised (observed usage exceeded it)"
-    return window, source
+    return line, source
 
 
 # ------------------------------------------------------------------------ notes
@@ -1223,8 +1248,9 @@ def hook_pre_compact(data: dict) -> int:
     _dump_dialogue(ctx, transcript, f"{now_ts()} 圧縮前の退避(trigger={trigger}{tokens})")
     if trigger == "auto" and usage:
         # Calibrate only when no explicit window was configured; a temporary /autocompact must not linger.
-        _, source = resolve_window(ctx, usage[1])
-        if source.startswith(("default", "calibrated")):
+        expected, source = resolve_window(ctx, usage[1])
+        near = expected * CALIBRATE_BAND[0] <= usage[0] <= expected * CALIBRATE_BAND[1]  # not idle / raised-window compaction
+        if source.startswith(("default", "calibrated")) and near:
             calibration = load_json(ctx.calibration_path, {})
             calibration[calibration_key(effective_model(ctx, usage[1]))] = usage[0]
             save_json(ctx.calibration_path, calibration)
@@ -1592,7 +1618,7 @@ def cmd_status(args) -> int:
     usage = last_usage(transcript, state.get("epoch_ts")) if transcript else None
     if usage:
         window, source = resolve_window(ctx, usage[1], usage[0])
-        print(f"context: {usage[0] // 1000}K / {window // 1000}K = {round(usage[0] * 100 / window)}% ({source}; model {usage[1]})")
+        print(f"context: {usage[0] // 1000}K of the auto-compact line {window // 1000}K = {round(usage[0] * 100 / window)}% ({source}; model {usage[1]})")
     else:
         print("context: unknown (no usage recorded since the last compaction)")
     note = ctx.find_note()
@@ -1700,16 +1726,28 @@ def _self_test_in(tmp: Path) -> None:
     _check(find_project_root(worktree) == project, "worktree -> main checkout")
 
     # model windows and parsing
-    _check(default_window("claude-opus-5-5")[0] == WINDOW_1M, "opus 5.5 is 1M")
-    _check(default_window("claude-haiku-4-5-20251001")[0] == WINDOW_200K, "haiku 4.5 is 200K")
-    _check(default_window("claude-opus-4-6")[0] == WINDOW_200K, "opus 4.6 is 200K")
+    test_window = 133_000  # compaction line 100_000: the flow fixtures below are written against a 100K line
+    _check(window_to_line(test_window) == 100_000, "test window maps to a 100K line")
+    _check((window_to_line(1_000_000), window_to_line(400_000)) == (967_000, 367_000), "documented compaction lines (1M, 400K)")
+    _check(LINE_200K == 167_000 and LINE_AUTO == 367_000 and WINDOW_1M == 967_000, "line constants")
+    _check(default_window("claude-opus-5-5")[0] == LINE_AUTO, "opus 5.5 compacts near 400K on auto")
+    _check(default_window("claude-haiku-5-5")[0] == LINE_AUTO, "haiku 5.5 is a native 1M model too")
+    _check(default_window("claude-haiku-4-5-20251001")[0] == LINE_200K, "haiku 4.5 is a 200K model")
+    _check(default_window("claude-opus-4-6")[0] == LINE_200K, "opus 4.6 is a 200K model")
+    _check(default_window("my-gateway-alias")[0] == LINE_AUTO and default_window(None)[0] == LINE_AUTO, "unrecognised ids notify early (auto 400K assumed)")
+    _check(default_window("global.anthropic.claude-opus-4-8-v1:0")[0] == LINE_AUTO, "global./apac. profile prefixes are stripped")
     _check(default_window("claude-opus-4-6[1m]")[0] == WINDOW_1M, "[1m] suffix")
-    _check(default_window("us.anthropic.claude-sonnet-5-5-v1:0")[0] == WINDOW_1M, "bedrock-style id canonicalized")
+    _check(default_window("us.anthropic.claude-sonnet-5-5-v1:0")[0] == LINE_AUTO, "bedrock-style id canonicalized")
     os.environ["CLAUDE_CODE_USE_BEDROCK"] = "1"
-    _check(default_window("claude-opus-5-5")[0] == WINDOW_200K, "third-party provider defaults to 200K")
+    for flag in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+        os.environ.pop("CLAUDE_CODE_USE_BEDROCK", None)
+        os.environ[flag] = "1"
+        _check(default_window("claude-opus-5-5")[0] == LINE_AUTO, f"opus 5.5 is native 1M on third-party providers ({flag})")
+        os.environ.pop(flag)
+    os.environ["CLAUDE_CODE_USE_BEDROCK"] = "1"
     os.environ.pop("CLAUDE_CODE_USE_BEDROCK")
     os.environ["CLAUDE_CODE_DISABLE_1M_CONTEXT"] = "1"
-    _check(default_window("claude-sonnet-5-5")[0] == WINDOW_200K, "disable 1M env")
+    _check(default_window("claude-sonnet-5-5")[0] == LINE_200K, "disable 1M env")
     os.environ.pop("CLAUDE_CODE_DISABLE_1M_CONTEXT")
     for raw, expected in (("500k", 500_000), ("1M", 1_000_000), (200, 200_000), ("200000", 200_000), ("x", None), (True, None)):
         _check(parse_window(raw) == expected, f"parse_window({raw!r})")
@@ -1718,15 +1756,15 @@ def _self_test_in(tmp: Path) -> None:
     ctx = Ctx(project, session)
     (project / ".claude").mkdir()
     save_json(config_dir() / "settings.json", {"autoCompactWindow": 500_000})
-    _check(resolve_window(ctx, "claude-opus-5-5")[0] == 500_000, "user settings window")
+    _check(resolve_window(ctx, "claude-opus-5-5")[0] == window_to_line(500_000), "user settings window")
     save_json(project / ".claude" / "settings.json", {"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": "300k"}}})
-    _check(resolve_window(ctx, "claude-opus-5-5")[0] == 300_000, "project modelSettings beats user")
+    _check(resolve_window(ctx, "claude-opus-5-5")[0] == window_to_line(300_000), "project modelSettings beats user")
     os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "100000"
-    _check(resolve_window(ctx, "claude-opus-5-5")[0] == 100_000, "env beats settings")
+    _check(resolve_window(ctx, "claude-opus-5-5")[0] == window_to_line(100_000), "env beats settings")
     os.environ.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
     _check(resolve_window(ctx, "claude-opus-5-5", observed=400_000)[0] == WINDOW_1M, "observed usage raises window")
     (project / ".claude" / "settings.json").unlink()
-    save_json(config_dir() / "settings.json", {"autoCompactWindow": 100_000})
+    save_json(config_dir() / "settings.json", {"autoCompactWindow": test_window})
 
     # transcript fixture
     transcript = tmp / "claude-config" / "projects" / "-proj" / f"{session}.jsonl"
@@ -1835,10 +1873,10 @@ def _self_test_in(tmp: Path) -> None:
     _check(not Ctx(project, session).calibration_path.exists(), "no calibration while settings define the window")
     save_json(config_dir() / "settings.json", {})
     code, _, _ = _call("PreCompact", {**pre, "trigger": "auto"})
-    _check(load_json(Ctx(project, session).calibration_path, {}).get("claude-opus-5-5") == 79_000, "calibration recorded")
+    _check("claude-opus-5-5" not in load_json(Ctx(project, session).calibration_path, {}), "no calibration from a compaction far below the line")
     _check(Ctx(project, session).state()["stale_at_compact"]["humans"] == 2, "staleness at compaction recorded")
-    Ctx(project, session).calibration_path.unlink()
-    save_json(config_dir() / "settings.json", {"autoCompactWindow": 100_000})
+    Ctx(project, session).calibration_path.unlink(missing_ok=True)
+    save_json(config_dir() / "settings.json", {"autoCompactWindow": test_window})
 
     # PostCompact + SessionStart(compact): new epoch, old usage ignored, card injected
     code, _, _ = _call("PostCompact", {**payload, "hook_event_name": "PostCompact", "trigger": "auto", "compact_summary": "要約本文"})
@@ -1946,12 +1984,13 @@ def _self_test_in(tmp: Path) -> None:
 
     # windows: cap configured windows at 200K models, [1m] via the selected model, re-arm on change
     save_json(config_dir() / "settings.json", {"autoCompactWindow": 500_000})
-    _check(resolve_window(ctx, "claude-haiku-4-5-20251001")[0] == WINDOW_200K, "configured window capped for 200K model")
+    _check(resolve_window(ctx, "claude-haiku-4-5-20251001")[0] == window_to_line(WINDOW_200K), "configured window capped for 200K model")
+    _check(resolve_window(ctx, "claude-haiku-5-5")[0] == window_to_line(500_000), "haiku 5.5 keeps a configured window above 200K")
     save_json(config_dir() / "settings.json", {})
     remember_selected_model(session, "claude-opus-4-6[1m]")
     _check(resolve_window(Ctx(project, session), "claude-opus-4-6")[0] == WINDOW_1M, "selected [1m] model widens window")
     _call("PostModelSwitch", {"session_id": session, "to_model": "claude-opus-4-6", "requested_model": None})
-    _check(resolve_window(Ctx(project, session), "claude-opus-4-6")[0] == WINDOW_200K, "model switch updates selection")
+    _check(resolve_window(Ctx(project, session), "claude-opus-4-6")[0] == LINE_200K, "model switch updates selection")
     latch = {"bands": [60, 75, 90], "nudges": 3, "emergency": True, "band_window": WINDOW_200K}
     _check(_rearm(latch, WINDOW_1M, 31.0) and latch["bands"] == [] and latch["nudges"] == 0, "latches re-armed on window change")
     latch = {"bands": [60, 75], "nudges": 2, "emergency": False, "band_window": WINDOW_1M}
@@ -1963,22 +2002,25 @@ def _self_test_in(tmp: Path) -> None:
     _check(selected_model(session) == "claude-opus-4-6[1m]", "model switch stores resolved id + [1m]")
     _call("PostModelSwitch", {"session_id": session, "to_model": "claude-opus-4-6", "requested_model": "opus"})
     os.environ["CLAUDE_CODE_USE_BEDROCK"] = "1"
-    _check(default_window("us.anthropic.claude-sonnet-5-v1:0")[0] == WINDOW_1M, "sonnet 5 is 1M on third-party providers")
+    _check(default_window("us.anthropic.claude-sonnet-5-v1:0")[0] == LINE_AUTO, "sonnet 5 is native 1M on third-party providers")
     os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "500000"
-    _check(resolve_window(ctx, "us.anthropic.claude-sonnet-5-v1:0", 300_000)[0] == 500_000, "explicit window kept for sonnet 5 on bedrock")
-    os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "500k"
-    _check(resolve_window(ctx, "claude-haiku-4-5")[1].startswith("default"), "env accepts plain token counts only")
+    _check(resolve_window(ctx, "us.anthropic.claude-sonnet-5-v1:0", 300_000)[0] == window_to_line(500_000), "explicit window kept for sonnet 5 on bedrock")
+    for raw, expected_line in (("500k", 467_000), ("200k", 167_000), ("1M", 967_000), ("200", 67_000), ("50000", 67_000), ("5M", 967_000)):
+        os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = raw
+        _check(resolve_window(ctx, "claude-sonnet-5-5")[0] == expected_line, f"env window {raw!r} -> line {expected_line}")
+    os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "lots"
+    _check(resolve_window(ctx, "claude-sonnet-5-5")[1].startswith("default"), "a non-numeric env window is ignored")
     os.environ.pop("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
     os.environ.pop("CLAUDE_CODE_USE_BEDROCK")
     save_json(ctx.calibration_path, {"claude-haiku-4-5": 165_000})
-    _check(resolve_window(ctx, "claude-haiku-4-5", 170_000)[0] == WINDOW_200K, "stale calibration dropped without jumping to 1M")
+    _check(resolve_window(ctx, "claude-haiku-4-5", 170_000)[0] == LINE_200K, "stale calibration dropped without jumping to 1M")
     save_json(config_dir() / "settings.json", {"autoCompactWindow": 500_000})
-    _check(resolve_window(ctx, "claude-haiku-4-5", 210_000)[0] == 500_000, "raise steps to the configured window first")
+    _check(resolve_window(ctx, "claude-haiku-4-5", 210_000)[0] == window_to_line(500_000), "raise steps to the configured window first")
     save_json(config_dir() / "settings.json", {})
     sub = project / "paper"
     (sub / ".claude").mkdir(parents=True)
     save_json(sub / ".claude" / "settings.json", {"autoCompactWindow": 300_000})
-    _check(resolve_window(Ctx.for_start(sub, session), "claude-opus-5-5")[0] == 300_000, "project settings read from the session dir")
+    _check(resolve_window(Ctx.for_start(sub, session), "claude-opus-5-5")[0] == window_to_line(300_000), "project settings read from the session dir")
 
     # note sections: ### subheadings stay inside their section; decisions only from 決定と理由
     sections = note_sections("## 現在の状態\n### 実験A\n- 走行中\n### 用語集\n- x\n## 未解決\n- [D-20261006-0d1e-1] を再確認\n")
@@ -2020,6 +2062,77 @@ def _self_test_in(tmp: Path) -> None:
     used = [int(n) for n in re.findall(rf"\[D-{today}-0d1e-(\d+)\]", read_text(ctx.decisions_path))]
     _check(f"next decision id: D-{today}-0d1e-{max(used, default=0) + 1}" in buf.getvalue(), "next id skips rolled-up ids")
     _check("raw:" in buf.getvalue() and "decisions:" in buf.getvalue(), "path prints absolute data paths")
+
+    # first epoch on the new `auto` 400K default: no settings, no calibration -> nudges must still come in time
+    save_json(config_dir() / "settings.json", {})
+    auto_project = tmp / "auto-proj"
+    (auto_project / ".git").mkdir(parents=True)
+    auto_sid = "5a5a5a5a-1111-2222-3333-444455556666"
+    auto_tr = tmp / "auto.jsonl"
+    stamp2 = "2026-01-03T01:00:{:02d}.000Z"
+    _write_transcript(auto_tr, [
+        _human("A案ではなくB案で。", stamp2.format(1)), _assistant("了解", 120_000, stamp2.format(2), model="claude-sonnet-5-5"),
+        _human("期限は金曜。", stamp2.format(3)), _assistant("承知", 215_000, stamp2.format(4), model="claude-sonnet-5-5"),
+        _human("凡例は右上。", stamp2.format(5)), _assistant("配置します", 224_000, stamp2.format(6), model="claude-sonnet-5-5"),
+    ])
+    auto_payload = {"session_id": auto_sid, "transcript_path": str(auto_tr), "cwd": str(auto_project), "permission_mode": "default"}
+    code, out, _ = _call("Stop", {**auto_payload, "hook_event_name": "Stop"})
+    _check(code == 0 and out, "224K on a 367K line (61%) nudges before the real compaction")
+    message = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    _check("367K" in message and "auto 400K" in message, "the nudge names the 367K line and where it comes from")
+    _write_transcript(auto_tr, [_assistant("続行", 345_000, stamp2.format(7), model="claude-sonnet-5-5")])
+    code, out, _ = _call("Stop", {**auto_payload, "hook_event_name": "Stop"})
+    _check(code == 0 and out, "345K (94%) crosses the next band in time")
+    big = tmp / "resumed.jsonl"
+    _write_transcript(big, [_human("長い会話の再開", stamp2.format(1)), _assistant("x", 600_000, stamp2.format(2), model="claude-sonnet-5-5")])
+    resumed = Ctx(auto_project, "7b7b7b7b-1111-2222-3333-444455556666")
+    _check(resolve_window(resumed, "claude-sonnet-5-5", 600_000)[0] == WINDOW_1M, "a resumed 600K chat (1M window) is not stuck on the 367K line")
+
+    # modelSettings: sizes are per model version, exact match only, whatever the dict order
+    save_json(config_dir() / "settings.json", {"modelSettings": {
+        "claude-sonnet-5": {"autoCompactWindow": 1_000_000},
+        "claude-sonnet-5-5": {"autoCompactWindow": 200_000},
+        "claude-opus-5": {"autoCompactWindow": 1_000_000},
+    }})
+    _check(resolve_window(ctx, "claude-sonnet-5-5")[0] == 167_000, "exact modelSettings key wins over a shorter one")
+    _check(resolve_window(ctx, "global.anthropic.claude-sonnet-5-5-v1:0")[0] == 167_000, "profile-prefixed id matches modelSettings")
+    _check(resolve_window(ctx, "claude-opus-5-5")[0] == LINE_AUTO, "a size saved for opus 5 does not leak to opus 5.5")
+    save_json(config_dir() / "settings.json", {})
+
+    # calibration is learned only near the expected line, and a line learned under a bigger window is not trusted
+    cal_project = tmp / "cal-proj"
+    (cal_project / ".git").mkdir(parents=True)
+    cal_sid = "6c6c6c6c-1111-2222-3333-444455556666"
+    cal_tr = tmp / "cal.jsonl"
+    cal_payload = {"session_id": cal_sid, "transcript_path": str(cal_tr), "cwd": str(cal_project), "permission_mode": "default"}
+    cal_ctx = Ctx(cal_project, cal_sid)
+    for tokens, learned, label in ((210_000, False, "idle compaction far below the line"), (960_000, False, "compaction under a raised 1M window"),
+                                   (352_000, True, "compaction near the line")):
+        cal_tr.write_text("", encoding="utf-8")
+        _write_transcript(cal_tr, [_human("x", stamp2.format(1)), _assistant("y", tokens, stamp2.format(2), model="claude-sonnet-5-5")])
+        _call("PreCompact", {**cal_payload, "hook_event_name": "PreCompact", "trigger": "auto"})
+        stored = load_json(cal_ctx.calibration_path, {}).get("claude-sonnet-5-5")
+        _check((stored == tokens) if learned else (stored != tokens), f"calibration: {label}")
+        if cal_ctx.calibration_path.exists() and not learned:
+            _check(stored is None, f"calibration untouched: {label}")
+    save_json(cal_ctx.calibration_path, {"claude-sonnet-5-5": 960_000})  # left by an older version, or a raised window
+    _check(resolve_window(cal_ctx, "claude-sonnet-5-5")[0] == LINE_AUTO, "a 960K calibration is ignored on auto")
+    _check("claude-sonnet-5-5" not in load_json(cal_ctx.calibration_path, {}), "and removed")
+    cal_tr.write_text("", encoding="utf-8")
+    _write_transcript(cal_tr, [_human("A", stamp2.format(1)), _assistant("a", 150_000, stamp2.format(2), model="claude-sonnet-5-5"),
+                               _human("B", stamp2.format(3)), _assistant("b", 345_000, stamp2.format(4), model="claude-sonnet-5-5"),
+                               _human("C", stamp2.format(5)), _assistant("c", 346_000, stamp2.format(6), model="claude-sonnet-5-5")])
+    save_json(cal_ctx.calibration_path, {"claude-sonnet-5-5": 960_000})
+    code, out, _ = _call("Stop", {**cal_payload, "hook_event_name": "Stop"})
+    _check(code == 0 and out and "94%" in json.loads(out)["hookSpecificOutput"]["additionalContext"], "a stale 960K calibration no longer hides the 94% nudge")
+
+    # Opus 4.7+ behind a provider and an unrecognised id both get nudged before 367K
+    for model_id, flag in (("us.anthropic.claude-opus-5-5-v1:0", "CLAUDE_CODE_USE_BEDROCK"), ("my-gateway-alias", None)):
+        if flag:
+            os.environ[flag] = "1"
+        _check(resolve_window(Ctx(auto_project, "8d8d8d8d-1111-2222-3333-444455556666"), model_id, 224_000)[0] == LINE_AUTO, f"{model_id}: 224K stays on the 367K line")
+        if flag:
+            os.environ.pop(flag)
 
     # a dotfiles repo at $HOME must not swallow non-git projects
     fake_home = tmp / "home"

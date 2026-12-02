@@ -101,7 +101,7 @@ python3 ${CLAUDE_SKILL_DIR}/scripts/ck.py status --project "${CLAUDE_PROJECT_DIR
 python3 ${CLAUDE_SKILL_DIR}/scripts/ck.py rollup --project "${CLAUDE_PROJECT_DIR}"
 ```
 
-`status` は次を表示する: コンテキスト使用率と自動圧縮ラインの基準、ノートの鮮度とサイズ、フックの登録状況。`hooks ... not installed` と出たら、下の「フックの導入」をユーザーに案内する(Claude 自身は実行しない)。
+`status` は次を表示する: 自動圧縮ラインに対する使用率とそのラインの根拠(`auto` 400K、設定値、学習した値など)、ノートの鮮度とサイズ、フックの登録状況。`hooks ... not installed` と出たら、下の「フックの導入」をユーザーに案内する(Claude 自身は実行しない)。
 
 `rollup` は `saved` のたびに自動で実行される。処理内容は次のとおり。
 
